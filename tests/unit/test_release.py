@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,12 +11,13 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+import runtime_image
 import release
 
 
@@ -114,6 +116,8 @@ class ReleaseTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
         env = patch.dict(os.environ, {
+            "IMAGE_REF": runtime_image.REGISTRY + "@sha256:" + "1" * 64, "SIF_SHA": "2" * 64,
+            "FINGERPRINT": "3" * 64,
             "GITHUB_SHA": "4" * 40, "GITHUB_REF_NAME": "v" + release.project_version(),
             "GITHUB_ACTOR": "runner", "GH_TOKEN": "fixture",
         })
@@ -195,6 +199,10 @@ assert "pkg_format: 2" in Path(os.environ["CONDARC"]).read_text()
 directory = Path(args[args.index("--output-folder") + 1], "noarch")
 source = Path(args[-1]).parent
 assert list(source.glob("src/gwflow_hmftools_virusinterpreter/*.py"))
+import json
+manifest = source / "src/gwflow_hmftools_virusinterpreter/image-manifest.json"
+assert json.loads(manifest.read_text()) == {"runtime": {
+    "registry_ref": os.environ["IMAGE_REF"], "sif_sha256": os.environ["SIF_SHA"]}}
 directory.mkdir(parents=True)
 (directory / "test.conda").write_bytes(b"synthetic build")
 """)
@@ -202,12 +210,119 @@ directory.mkdir(parents=True)
         env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}")
         subprocess.run(["bash", ROOT / "scripts/build-package.sh", self.work / "out"], check=True, env=env)
         self.assertEqual((self.work / "out/test.conda").read_bytes(), b"synthetic build")
+        self.assertEqual(json.loads((ROOT / "src/gwflow_hmftools_virusinterpreter/image-manifest.json").read_text()), {})
+
+    def test_fingerprint_covers_image_files_tools_and_arguments(self):
+        context = self.work / "context"
+        shutil.copytree(runtime_image.CONTEXT, context)
+        with patch.object(runtime_image, "CONTEXT", context):
+            def key(version="A"):
+                return runtime_image.fingerprint(runtime_image.image_inputs({"tool": version}))
+            first = key()
+            self.assertNotEqual(first, key("B"))
+            with patch.object(runtime_image, "BUILD_OPTIONS", ["--arch", "amd64", "--reproducible"]):
+                self.assertNotEqual(first, key())
+            (self.work / "pyproject.toml").write_text("version = '9.9.9'")
+            self.assertEqual(first, key())
+            envs = context / "envs"
+            source = next(envs.iterdir())
+            second = Path(tempfile.mkdtemp(prefix="test-", dir=envs))
+            shutil.copytree(source, second, dirs_exist_ok=True)
+            with_two = key()
+            self.assertNotEqual(first, with_two)
+            lock = second / "conda-linux-64.lock"
+            lock.write_bytes(lock.read_bytes() + b"# change\n")
+            self.assertNotEqual(with_two, key())
+            valid = lock.read_bytes()
+            lock.write_bytes(valid.replace(b".conda#", b".conda#BAD", 1))
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                key()
+            lock.unlink()
+            with self.assertRaisesRegex(ValueError, "conda-linux-64.lock"):
+                key()
+            lock.write_bytes(valid)
+            definition = context / "Apptainer.def"
+            definition.write_text(definition.read_text() + "\n%files\n  ../pyproject.toml /opt/out\n")
+            with self.assertRaisesRegex(ValueError, "Unfingerprinted"):
+                key()
+
+    def test_second_environment_must_match_its_own_installed_packages(self):
+        context = self.work / "context"
+        context.mkdir()
+        (context / "Apptainer.def").write_bytes(b"fixture")
+        for name, version in (("current", "2"), ("legacy", "1")):
+            env = context / "envs" / name
+            env.mkdir(parents=True)
+            (env / "environment.yml").write_text(f"name: {name}\n")
+            (env / "conda-linux-64.lock").write_text(
+                f"@EXPLICIT\nhttps://conda.anaconda.org/conda-forge/linux-64/tool-{version}.conda#{version * 64}\n"
+            )
+
+        def output(command):
+            if command[1] == "inspect":
+                return b"fixture"
+            if "cat" in command:
+                return (context / command[-1].replace("/opt/gwflow-envs/", "envs/")).read_bytes()
+            # Both prefixes contain version 2, despite the separate embedded locks.
+            return json.dumps({"fn": "tool-2.conda", "sha256": "2" * 64}).encode() + b"\0"
+
+        with (patch.object(runtime_image, "CONTEXT", context),
+              patch.object(subprocess, "check_output", side_effect=output),
+              patch.object(subprocess, "run"),
+              self.assertRaisesRegex(ValueError, "legacy")):
+            runtime_image.test_image(self.work / "runtime.sif")
+
+    def test_only_confirmed_missing_manifest_permits_a_build(self):
+        for status, code in [(404, "MANIFEST_UNKNOWN"), (404, "NAME_UNKNOWN"), (404, "DENIED"),
+                             (401, "UNAUTHORIZED"), (403, "DENIED"), (429, "TOOMANYREQUESTS"), (500, "UNKNOWN")]:
+            with self.subTest(status=status, code=code):
+                token = io.BytesIO(b'{"token":"fixture"}')
+                token.status = 200
+                error = HTTPError("https://registry.invalid", status, "", {},
+                                  io.BytesIO(json.dumps({"errors": [{"code": code}]}).encode()))
+                with patch.object(runtime_image, "urlopen", side_effect=[token, error]), redirect_stdout(io.StringIO()):
+                    if code in {"MANIFEST_UNKNOWN", "NAME_UNKNOWN"}:
+                        self.assertIsNone(runtime_image.resolve("build-test"))
+                    else:
+                        with self.assertRaises(HTTPError):
+                            runtime_image.resolve("build-test")
+
+    def test_image_publication_requires_public_visibility_and_a_verified_anonymous_pull(self):
+        digest = "sha256:" + "1" * 64
+        ref = f"{runtime_image.REGISTRY}@{digest}"
+        saved = {"fingerprint": "3" * 64, "cache_digest": digest, "sif_sha256": "2" * 64}
+        output = self.work / "outputs"
+        with (
+            patch.object(runtime_image, "verify", return_value=saved),
+            patch.object(runtime_image, "resolve", return_value=runtime_image.Manifest(digest, "2" * 64, 10)),
+            patch.object(subprocess, "check_output") as package,
+            patch.object(runtime_image, "pull") as pull,
+            patch.dict(os.environ, GITHUB_OUTPUT=str(output)),
+        ):
+            for visibility in ("private", "internal"):
+                package.return_value = json.dumps({"visibility": visibility})
+                with self.subTest(visibility=visibility), self.assertRaisesRegex(ValueError, "must be public"):
+                    runtime_image.publish(self.work)
+                self.assertFalse(output.exists())
+            pull.assert_not_called()
+            package.return_value = '{"visibility":"public"}'
+            pull.side_effect = ValueError("SIF checksum mismatch")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                runtime_image.publish(self.work)
+            self.assertFalse(output.exists())
+            pull.reset_mock(side_effect=True)
+            runtime_image.publish(self.work)
+            pull.assert_called_once_with(ref, unittest.mock.ANY, saved["sif_sha256"], anonymous=True, size=10)
+            self.assertIn(f"image_ref={ref}", output.read_text().splitlines())
 
     def test_saved_package_is_bound_to_commit_and_tested_bytes(self):
         path = self.work / f"{release.PACKAGE}-{release.project_version()}-py_0.conda"
         path.write_bytes(b"synthetic")
         expected = release.metadata(self.work, save=True)
         self.assertEqual(expected, release.metadata(self.work))
+        with patch.dict(os.environ, {"SIF_SHA": "5" * 64}):
+            with self.assertRaisesRegex(ValueError, "differ"):
+                release.metadata(self.work)
         with patch.dict(os.environ, {"GITHUB_SHA": "5" * 40}):
             with self.assertRaisesRegex(ValueError, "differ"):
                 release.metadata(self.work)
@@ -235,6 +350,7 @@ directory.mkdir(parents=True)
             self.assertIn(f"gwflow=={release.MIN_GWFLOW}", visible)
             self.assertIn(f"/tree/v{version}/example", visible)
             keys = ["filename", "conda_sha256", "source"]
+            keys.extend(["image_ref", "sif_sha256", "fingerprint"])
             for key in keys:
                 self.assertIn(data[key], details)
             for run in ("11", "22"):

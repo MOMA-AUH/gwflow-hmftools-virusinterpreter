@@ -26,6 +26,7 @@ test:
   imports:
     - gwflow_hmftools_virusinterpreter
   commands:
+    - python -c "from inspect import signature; from gwflow_hmftools_virusinterpreter import virusinterpreter; assert signature(virusinterpreter).parameters['image'].default is None"
     - python -c "from gwflow_hmftools_virusinterpreter import virusinterpreter"
 
 about:
