@@ -28,6 +28,7 @@ test:
   commands:
     - python -c "from inspect import signature; from gwflow_hmftools_virusinterpreter import virusinterpreter; assert signature(virusinterpreter).parameters['image'].default is None"
     - python -c "from gwflow_hmftools_virusinterpreter import virusinterpreter"
+    - python -c "import json; from importlib.resources import files; json.loads(files('gwflow_hmftools_virusinterpreter').joinpath('image-manifest.json').read_text())"
 
 about:
   summary: {{ project["description"] }}
