@@ -13,6 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from runtime_image import REGISTRY, SHA
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "gwflow-hmftools-virusinterpreter"
@@ -198,6 +199,14 @@ def metadata(directory, save=False):
     identity = {"package": PACKAGE, "version": version, "build": name[1], "tag": tag, "source": source,
                 "filename": artifact.name, "conda_sha256": digest}
     line = f"{digest}  {artifact.name}\n"
+    ref = env["IMAGE_REF"]
+    sha = env["SIF_SHA"]
+    fingerprint = env["FINGERPRINT"]
+    if (not re.fullmatch(re.escape(REGISTRY) + "@sha256:" + SHA, ref)
+            or not re.fullmatch(SHA, sha) or not re.fullmatch(SHA, fingerprint)):
+        raise ValueError("Invalid release image identity")
+    identity.update(image_ref=ref, fingerprint=fingerprint, sif_sha256=sha)
+    line += f"{sha}  runtime.sif\n"
     path = directory / "release.json"
     sums = directory / "SHA256SUMS"
     if save:
@@ -256,6 +265,13 @@ def render_notes(data, repo, source_ci, release_run):
     platform = "x86-64 Linux"
     example = f"Start with the [example workflow]({url}/tree/{tag}/example) to run a small example."
     extra_rows = ""
+    platform += " with Apptainer"
+    example += (f" If your cluster’s frontend and workers don’t share the default image cache, "
+                f"[configure a shared cache]({url}/blob/{tag}/README.md#install-for-a-workflow).")
+    extra_rows = f"""
+| Registry image | `{data['image_ref']}` |
+| SIF SHA-256 | `{data['sif_sha256']}` |
+| Image build fingerprint | `{data['fingerprint']}` |"""
     return f"""{release_summary(tag)}
 
 ## Install

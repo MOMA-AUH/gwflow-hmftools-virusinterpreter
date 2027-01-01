@@ -1,9 +1,15 @@
 # gwflow-hmftools-virusinterpreter
 
-Use the virusinterpreter task for GRCh38 paired DNA analysis. Supply an absolute SIF path
-for hmftools-virus-interpreter:1.7.2--hdfd78af_0 with the executable on PATH. The package does not bundle an image.
+Run virusinterpreter for paired GRCh38 DNA analysis with gwflow. Starting with 0.1.1,
+omit `image` to let gwflow fetch the public, digest-pinned Apptainer image.
+Set `GWFLOW_IMAGE_CACHE` to a shared directory on clusters. Pass an absolute
+SIF path to `image` to override the default. The executable must be on PATH.
 
-See [example/workflow.py](example/workflow.py) for the file inputs and budget.
-Replace example paths with actual files and set WORKFLOW_SIF before planning.
-The installed-package fixture checks registration only. Validate the runtime
-separately with the reference bundle and the paired workflow.
+The [example](example/workflow.py) shows the required inputs. Replace the
+placeholder paths with your files. Set `WORKFLOW_SIF` only for local overrides
+or source builds. The source manifest stays empty until release packaging.
+
+See the [runtime definition](images/runtime/Apptainer.def) and
+[package lock](images/runtime/envs/runtime/conda-linux-64.lock).
+The integration test registers the analysis and uses a small gwflow job to
+verify executable discovery, image retrieval, and reuse without sample data.

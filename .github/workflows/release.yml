@@ -28,9 +28,76 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 scripts/release.py guard
 
-  build-package:
+  prepare-image:
     needs: authorize
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-tools
+      - id: saved
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release.py saved sif-candidate
+      - if: steps.saved.outputs.id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ steps.saved.outputs.id }}
+          path: ${{ runner.temp }}/image
+      - name: Verify the saved candidate, test the registry hit or build on a confirmed miss
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/runtime_image.py prepare "$RUNNER_TEMP/image"
+      - if: steps.saved.outputs.id == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sif-candidate
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          compression-level: 0
+
+  upload-image:
+    needs: prepare-image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.registry.outputs.image_ref }}
+      sif_sha: ${{ steps.registry.outputs.sif_sha }}
+      fingerprint: ${{ steps.registry.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/native-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: sif-candidate
+          path: ${{ runner.temp }}/image
+      - name: Publish or compare existing SIF and test digest retrieval
+        id: registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/runtime_image.py publish "$RUNNER_TEMP/image"
+
+  build-package:
+    needs: upload-image
+    runs-on: ubuntu-24.04
+    env: &image-identity
+      IMAGE_REF: ${{ needs.upload-image.outputs.image_ref }}
+      SIF_SHA: ${{ needs.upload-image.outputs.sif_sha }}
+      FINGERPRINT: ${{ needs.upload-image.outputs.fingerprint }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -48,6 +115,8 @@ jobs:
           path: ${{ runner.temp }}/package
       - if: steps.saved.outputs.id == ''
         uses: ./.github/actions/native-tools
+        with:
+          conda: 'true'
       - name: Build the noarch package and record the exact artifact
         if: steps.saved.outputs.id == ''
         shell: bash -el {0}
@@ -65,16 +134,19 @@ jobs:
           if-no-files-found: error
 
   qualify-package:
-    needs: [build-package]
+    needs: [build-package, upload-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
+    env: *image-identity
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/native-tools
+        with:
+          conda: 'true'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           github-token: ${{ github.token }}
@@ -82,10 +154,11 @@ jobs:
           name: release-package
           path: ${{ runner.temp }}/package
       - run: python3 scripts/release.py verify "$RUNNER_TEMP/package"
+      - run: python3 scripts/runtime_image.py pull "$RUNNER_TEMP/runtime.sif"
       - name: Run installed unit tests and the full synthetic fixture
         shell: bash -el {0}
         run: |
-          bash scripts/validate-package.sh "$RUNNER_TEMP"/package/*.conda "$RUNNER_TEMP/qualification" 1.2.1
+          bash scripts/validate-package.sh "$RUNNER_TEMP"/package/*.conda "$RUNNER_TEMP/runtime.sif" "$RUNNER_TEMP/qualification" 1.2.1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-qualification-${{ github.run_attempt }}
@@ -97,9 +170,10 @@ jobs:
           if-no-files-found: error
 
   upload-conda:
-    needs: [qualify-package]
+    needs: [qualify-package, upload-image]
     runs-on: ubuntu-24.04
     environment: anaconda-release
+    env: *image-identity
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -126,16 +200,19 @@ jobs:
         run: python scripts/release.py publish-conda "$RUNNER_TEMP/package"
 
   channel-test:
-    needs: [upload-conda]
+    needs: [upload-conda, upload-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
+    env: *image-identity
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: ./.github/actions/native-tools
+        with:
+          conda: 'true'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           github-token: ${{ github.token }}
@@ -143,10 +220,11 @@ jobs:
           name: release-package
           path: ${{ runner.temp }}/package
       - run: python3 scripts/release.py verify "$RUNNER_TEMP/package"
+      - run: python3 scripts/runtime_image.py pull "$RUNNER_TEMP/runtime.sif"
       - name: Install from the public channel and run the installed fixture
         shell: bash -el {0}
         run: |
-          bash scripts/validate-package.sh "$RUNNER_TEMP"/package/*.conda "$RUNNER_TEMP/channel-test" 1.2.1 channel
+          bash scripts/validate-package.sh "$RUNNER_TEMP"/package/*.conda "$RUNNER_TEMP/runtime.sif" "$RUNNER_TEMP/channel-test" 1.2.1 channel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: channel-qualification-${{ github.run_attempt }}
@@ -158,11 +236,12 @@ jobs:
           if-no-files-found: error
 
   release-notes:
-    needs: [authorize, channel-test]
+    needs: [authorize, channel-test, upload-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
+    env: *image-identity
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

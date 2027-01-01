@@ -12,6 +12,20 @@ cp pyproject.toml README.md LICENSE "$source_tree/"
 cp -R conda-recipe "$source_tree/"
 cp -R src/gwflow_hmftools_virusinterpreter "$source_tree/src/"
 find "$source_tree" -type d -name __pycache__ -prune -exec rm -rf {} +
+manifest="$source_tree/src/gwflow_hmftools_virusinterpreter/image-manifest.json"
+python - "$manifest" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+if json.loads(path.read_text()) != {}:
+    sys.exit("The source manifest must be empty")
+if os.environ.get("IMAGE_REF"):
+    path.write_text(json.dumps({"runtime": {
+        "registry_ref": os.environ["IMAGE_REF"], "sif_sha256": os.environ["SIF_SHA"]
+    }}, indent=2) + "\n")
+PY
 cat > "$temporary/condarc" <<'YAML'
 conda_build:
   pkg_format: 2

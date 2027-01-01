@@ -3,6 +3,8 @@
 set -euo pipefail
 package=$(realpath "${1:?expected Conda file required}")
 shift
+image=$(realpath "${1:?staged SIF required}")
+shift
 work=$(realpath -m "${1:?fresh working directory required}")
 gwflow_version=${2:?exact gwflow version required}
 mode=${3:-local}
@@ -33,6 +35,7 @@ cd "$work"
 conda run -p "$prefix" python "$repo/scripts/verify-install.py" "$package" "$gwflow_version" "$mode"
 conda run --no-capture-output -p "$prefix" python -m unittest discover -s "$repo/tests/unit" -v 2>&1 | tee unit.log
 fixture=("$repo/tests/integration/run_local.py" --workdir "$work/fixture")
+fixture+=(--image "$image")
 conda run --no-capture-output -p "$prefix" python "${fixture[@]}" 2>&1 | tee fixture.log
 test -s "$work/fixture/fixture-evidence.json"
 conda list --explicit --sha256 -p "$prefix" > environment.lock

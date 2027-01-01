@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sys
 from importlib.metadata import version
 from importlib.resources import files
@@ -22,6 +23,14 @@ if not (record["name"] == package and record["subdir"] == "noarch"
         and version("gwflow") == gwflow_version and sys.version_info[:2] == (3, 12)
         and module.is_relative_to(Path(sys.prefix).resolve())):
     sys.exit("Installed identities differ from the selected package or environment")
+expected_manifest = {}
+if os.environ.get("IMAGE_REF"):
+    expected_manifest["runtime"] = {
+        "registry_ref": os.environ["IMAGE_REF"], "sif_sha256": os.environ["SIF_SHA"]
+    }
+manifest = module / "image-manifest.json"
+if json.loads(manifest.read_text()) != expected_manifest:
+    sys.exit("Installed image manifest differs from the selected image")
 if mode == "channel":
     if (url.netloc != "conda.anaconda.org"
             or url.path.lower() != f"/moma-auh/noarch/{artifact.name}".lower()):

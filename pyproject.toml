@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gwflow-hmftools-virusinterpreter"
-version = "0.1.0"
+version = "0.1.1"
 description = "Run virusinterpreter for paired GRCh38 whole genomes"
 readme = "README.md"
 license = "MIT"
@@ -14,6 +14,9 @@ dependencies = ["gwflow>=1.2.1,<2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+gwflow_hmftools_virusinterpreter = ["image-manifest.json"]
 
 [project.urls]
 Repository = "https://github.com/MOMA-AUH/gwflow-hmftools-virusinterpreter"
